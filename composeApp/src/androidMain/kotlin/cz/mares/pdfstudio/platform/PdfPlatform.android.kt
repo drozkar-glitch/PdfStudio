@@ -11,12 +11,19 @@ import android.graphics.Path
 import android.graphics.Rect
 import android.graphics.RectF
 import android.graphics.Typeface
+import android.graphics.pdf.LoadParams
 import android.graphics.pdf.PdfDocument
 import android.graphics.pdf.PdfRenderer
+import android.graphics.pdf.PdfRendererPreV
+import android.graphics.pdf.RenderParams
+import android.os.Build
 import android.os.ParcelFileDescriptor
+import android.os.ext.SdkExtensions
 import android.text.Layout
 import android.text.StaticLayout
 import android.text.TextPaint
+import androidx.annotation.RequiresApi
+import androidx.annotation.RequiresExtension
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.core.content.FileProvider
@@ -64,58 +71,179 @@ internal class AndroidPdfPlatformBridge : PdfPlatformBridge {
         AndroidBridgeHolder.clearExternalPdf()
     }
 
-    override suspend fun loadPdfBytes(bytes: ByteArray, fileNameHint: String?): List<PdfPageModel> {
-        val context = AndroidBridgeHolder.appContext ?: return emptyList()
-        val resultPages = mutableListOf<PdfPageModel>()
-        val tempFile = File(context.cacheDir, "temp_import_${System.currentTimeMillis()}.pdf")
+    override suspend fun loadPdfBytes(
+        bytes: ByteArray,
+        fileNameHint: String?,
+        password: String?
+    ): PdfLoadResult {
+        val context = AndroidBridgeHolder.appContext ?: return PdfLoadResult.Failed
+        val tempFile = File(context.cacheDir, "temp_import_${System.nanoTime()}.pdf")
 
-        try {
+        return try {
             tempFile.writeBytes(bytes)
-            val pfd = ParcelFileDescriptor.open(tempFile, ParcelFileDescriptor.MODE_READ_ONLY)
-            val renderer = PdfRenderer(pfd)
-
-            for (i in 0 until renderer.pageCount) {
-                val page = renderer.openPage(i)
-                val scale = if (page.width > 0) {
-                    defaultPageWidth.toFloat() / page.width.toFloat()
-                } else {
-                    2.0f
-                }.coerceIn(1.0f, 3.0f)
-
-                val bmpWidth = (page.width * scale).toInt().coerceAtLeast(100)
-                val bmpHeight = (page.height * scale).toInt().coerceAtLeast(100)
-
-                val bitmap = Bitmap.createBitmap(bmpWidth, bmpHeight, Bitmap.Config.ARGB_8888)
-                val canvas = Canvas(bitmap)
-                canvas.drawColor(Color.WHITE)
-
-                page.render(bitmap, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
-                page.close()
-
-                val out = ByteArrayOutputStream()
-                bitmap.compress(Bitmap.CompressFormat.PNG, 100, out)
-
-                resultPages.add(
-                    PdfPageModel(
-                        id = UUID.randomUUID().toString(),
-                        width = bmpWidth,
-                        height = bmpHeight,
-                        imageBytes = out.toByteArray()
-                    )
-                )
+            if (password == null) {
+                try {
+                    PdfLoadResult.Success(renderWithLegacyRenderer(tempFile))
+                } catch (e: SecurityException) {
+                    // PDF je chranene heslem (nebo pouziva nepodporovane zabezpeceni)
+                    if (canOpenPasswordProtectedPdf()) {
+                        PdfLoadResult.PasswordRequired
+                    } else {
+                        PdfLoadResult.PasswordUnsupported
+                    }
+                }
+            } else {
+                try {
+                    when {
+                        Build.VERSION.SDK_INT >= Build.VERSION_CODES.VANILLA_ICE_CREAM -> {
+                            PdfLoadResult.Success(renderWithPasswordApi35(tempFile, password))
+                        }
+                        Build.VERSION.SDK_INT >= Build.VERSION_CODES.R &&
+                            SdkExtensions.getExtensionVersion(Build.VERSION_CODES.S) >= 13 -> {
+                            PdfLoadResult.Success(renderWithPasswordPreV(tempFile, password))
+                        }
+                        else -> PdfLoadResult.PasswordUnsupported
+                    }
+                } catch (e: SecurityException) {
+                    PdfLoadResult.WrongPassword
+                }
             }
-
-            renderer.close()
-            pfd.close()
         } catch (e: Exception) {
             e.printStackTrace()
+            PdfLoadResult.Failed
+        } catch (e: OutOfMemoryError) {
+            e.printStackTrace()
+            PdfLoadResult.Failed
         } finally {
             if (tempFile.exists()) {
                 tempFile.delete()
             }
         }
+    }
 
-        return resultPages
+    private fun canOpenPasswordProtectedPdf(): Boolean {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.VANILLA_ICE_CREAM) return true
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            return SdkExtensions.getExtensionVersion(Build.VERSION_CODES.S) >= 13
+        }
+        return false
+    }
+
+    private fun renderWithLegacyRenderer(file: File): List<PdfPageModel> {
+        val pfd = ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY)
+        var renderer: PdfRenderer? = null
+        try {
+            val activeRenderer = PdfRenderer(pfd)
+            renderer = activeRenderer
+            val pages = mutableListOf<PdfPageModel>()
+            for (i in 0 until activeRenderer.pageCount) {
+                val page = activeRenderer.openPage(i)
+                try {
+                    pages.add(
+                        rasterizePage(page.width, page.height) { bitmap ->
+                            page.render(bitmap, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
+                        }
+                    )
+                } finally {
+                    page.close()
+                }
+            }
+            return pages
+        } finally {
+            runCatching { renderer?.close() }
+            runCatching { pfd.close() }
+        }
+    }
+
+    @RequiresApi(Build.VERSION_CODES.VANILLA_ICE_CREAM)
+    private fun renderWithPasswordApi35(file: File, password: String): List<PdfPageModel> {
+        val pfd = ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY)
+        var renderer: PdfRenderer? = null
+        try {
+            val params = LoadParams.Builder().setPassword(password).build()
+            val activeRenderer = PdfRenderer(pfd, params)
+            renderer = activeRenderer
+            val pages = mutableListOf<PdfPageModel>()
+            for (i in 0 until activeRenderer.pageCount) {
+                val page = activeRenderer.openPage(i)
+                try {
+                    pages.add(
+                        rasterizePage(page.width, page.height) { bitmap ->
+                            page.render(bitmap, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
+                        }
+                    )
+                } finally {
+                    page.close()
+                }
+            }
+            return pages
+        } finally {
+            runCatching { renderer?.close() }
+            runCatching { pfd.close() }
+        }
+    }
+
+    @RequiresExtension(extension = Build.VERSION_CODES.S, version = 13)
+    private fun renderWithPasswordPreV(file: File, password: String): List<PdfPageModel> {
+        val pfd = ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY)
+        var renderer: PdfRendererPreV? = null
+        try {
+            val params = LoadParams.Builder().setPassword(password).build()
+            val activeRenderer = PdfRendererPreV(pfd, params)
+            renderer = activeRenderer
+            val renderParams = RenderParams.Builder(RenderParams.RENDER_MODE_FOR_DISPLAY).build()
+            val pages = mutableListOf<PdfPageModel>()
+            for (i in 0 until activeRenderer.pageCount) {
+                val page = activeRenderer.openPage(i)
+                try {
+                    pages.add(
+                        rasterizePage(page.width, page.height) { bitmap ->
+                            page.render(bitmap, null, null, renderParams)
+                        }
+                    )
+                } finally {
+                    page.close()
+                }
+            }
+            return pages
+        } finally {
+            runCatching { renderer?.close() }
+            runCatching { pfd.close() }
+        }
+    }
+
+    private inline fun rasterizePage(
+        pageWidth: Int,
+        pageHeight: Int,
+        renderInto: (Bitmap) -> Unit
+    ): PdfPageModel {
+        val scale = if (pageWidth > 0) {
+            defaultPageWidth.toFloat() / pageWidth.toFloat()
+        } else {
+            2.0f
+        }.coerceIn(1.0f, 3.0f)
+
+        val bmpWidth = (pageWidth * scale).toInt().coerceAtLeast(100)
+        val bmpHeight = (pageHeight * scale).toInt().coerceAtLeast(100)
+
+        val bitmap = Bitmap.createBitmap(bmpWidth, bmpHeight, Bitmap.Config.ARGB_8888)
+        try {
+            val canvas = Canvas(bitmap)
+            canvas.drawColor(Color.WHITE)
+            renderInto(bitmap)
+
+            val out = ByteArrayOutputStream()
+            bitmap.compress(Bitmap.CompressFormat.PNG, 100, out)
+
+            return PdfPageModel(
+                id = UUID.randomUUID().toString(),
+                width = bmpWidth,
+                height = bmpHeight,
+                imageBytes = out.toByteArray()
+            )
+        } finally {
+            bitmap.recycle()
+        }
     }
 
     override suspend fun generateBlankPage(width: Int, height: Int): PdfPageModel {

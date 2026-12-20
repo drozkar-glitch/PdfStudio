@@ -134,10 +134,22 @@ internal class IosPdfPlatformBridge : PdfPlatformBridge {
         IosBridgeHolder.clearExternalPdf()
     }
 
-    override suspend fun loadPdfBytes(bytes: ByteArray, fileNameHint: String?): List<PdfPageModel> {
+    override suspend fun loadPdfBytes(
+        bytes: ByteArray,
+        fileNameHint: String?,
+        password: String?
+    ): PdfLoadResult {
         val pages = mutableListOf<PdfPageModel>()
         val nsData = bytes.toNSData()
-        val pdfDoc = PDFDocument(data = nsData) ?: return emptyList()
+        val pdfDoc = PDFDocument(data = nsData) ?: return PdfLoadResult.Failed
+
+        if (pdfDoc.isLocked) {
+            if (password == null) return PdfLoadResult.PasswordRequired
+            if (!pdfDoc.unlockWithPassword(password) || pdfDoc.isLocked) {
+                return PdfLoadResult.WrongPassword
+            }
+        }
+
         val pageCount = pdfDoc.pageCount.toInt()
 
         for (i in 0 until pageCount) {
@@ -173,7 +185,7 @@ internal class IosPdfPlatformBridge : PdfPlatformBridge {
             }
         }
 
-        return pages
+        return if (pages.isEmpty()) PdfLoadResult.Failed else PdfLoadResult.Success(pages)
     }
 
     override suspend fun generateBlankPage(width: Int, height: Int): PdfPageModel {

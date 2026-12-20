@@ -6,6 +6,7 @@ import cz.mares.pdfstudio.model.NormalizedPoint
 import cz.mares.pdfstudio.model.PdfPageModel
 import cz.mares.pdfstudio.model.PdfTextBox
 import cz.mares.pdfstudio.model.RedactRect
+import cz.mares.pdfstudio.platform.PdfLoadResult
 import cz.mares.pdfstudio.platform.PdfPlatformBridge
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -17,6 +18,12 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlin.random.Random
 
+internal data class PdfPasswordRequest(
+    val fileName: String,
+    val isAppend: Boolean,
+    val isWrongPassword: Boolean = false
+)
+
 internal data class PdfUiState(
     val documentTitle: String = "Novy_dokument",
     val pages: List<PdfPageModel> = emptyList(),
@@ -26,7 +33,8 @@ internal data class PdfUiState(
     val strokeWidthRatio: Float = 0.005f,
     val fontSizeRatio: Float = 0.028f,
     val isLoading: Boolean = false,
-    val statusMessage: String? = null
+    val statusMessage: String? = null,
+    val passwordRequest: PdfPasswordRequest? = null
 )
 
 internal class PdfStateHolder(private val bridge: PdfPlatformBridge) {
@@ -36,6 +44,9 @@ internal class PdfStateHolder(private val bridge: PdfPlatformBridge) {
     val uiState: StateFlow<PdfUiState> = _uiState.asStateFlow()
 
     private var lastHandledExternalId: Long = -1L
+
+    // Bajty zaheslovaneho PDF drzime jen v pameti po dobu zobrazeni dialogu pro heslo
+    private var pendingProtectedBytes: ByteArray? = null
 
     init {
         scope.launch {
@@ -62,34 +73,110 @@ internal class PdfStateHolder(private val bridge: PdfPlatformBridge) {
     }
 
     private fun loadExternalDocument(bytes: ByteArray, name: String) {
+        processDocument(bytes = bytes, name = name, isAppend = false, password = null)
+    }
+
+    private fun processDocument(bytes: ByteArray, name: String, isAppend: Boolean, password: String?) {
         scope.launch {
-            _uiState.update { it.copy(isLoading = true, statusMessage = null) }
-            val loaded = withContext(Dispatchers.Default) {
-                bridge.loadPdfBytes(bytes, name)
+            _uiState.update { it.copy(isLoading = true, statusMessage = null, passwordRequest = null) }
+            val result = withContext(Dispatchers.Default) {
+                bridge.loadPdfBytes(bytes, name, password)
             }
-            if (loaded.isNotEmpty()) {
-                val cleanTitle = name
-                    .removeSuffix(".pdf")
-                    .removeSuffix(".PDF")
-                    .ifBlank { "Dokument" }
-                _uiState.update {
-                    it.copy(
-                        documentTitle = cleanTitle,
-                        pages = loaded,
-                        currentPageIndex = 0,
-                        selectedTool = EditTool.NONE,
-                        isLoading = false,
-                        statusMessage = "Načteno stránek: ${loaded.size}"
-                    )
+            when (result) {
+                is PdfLoadResult.Success -> {
+                    pendingProtectedBytes = null
+                    val loaded = result.pages
+                    if (loaded.isEmpty()) {
+                        showLoadFailure(isAppend)
+                    } else if (isAppend) {
+                        _uiState.update { state ->
+                            val combined = state.pages + loaded
+                            state.copy(
+                                pages = combined,
+                                currentPageIndex = combined.lastIndex,
+                                isLoading = false,
+                                statusMessage = "Připojeno stránek: ${loaded.size}"
+                            )
+                        }
+                    } else {
+                        val cleanTitle = name
+                            .removeSuffix(".pdf")
+                            .removeSuffix(".PDF")
+                            .ifBlank { "Dokument" }
+                        _uiState.update {
+                            it.copy(
+                                documentTitle = cleanTitle,
+                                pages = loaded,
+                                currentPageIndex = 0,
+                                selectedTool = EditTool.NONE,
+                                isLoading = false,
+                                statusMessage = "Načteno stránek: ${loaded.size}"
+                            )
+                        }
+                    }
                 }
-            } else {
-                _uiState.update {
-                    it.copy(
-                        isLoading = false,
-                        statusMessage = "Soubor PDF se nepodařilo načíst."
-                    )
+                PdfLoadResult.PasswordRequired, PdfLoadResult.WrongPassword -> {
+                    pendingProtectedBytes = bytes
+                    _uiState.update {
+                        it.copy(
+                            isLoading = false,
+                            passwordRequest = PdfPasswordRequest(
+                                fileName = name,
+                                isAppend = isAppend,
+                                isWrongPassword = result == PdfLoadResult.WrongPassword
+                            )
+                        )
+                    }
+                }
+                PdfLoadResult.PasswordUnsupported -> {
+                    pendingProtectedBytes = null
+                    _uiState.update {
+                        it.copy(
+                            isLoading = false,
+                            statusMessage = "PDF je chráněné heslem, ale tato verze systému ho neumí odemknout (Android 11+ s aktuálními aktualizacemi systému)."
+                        )
+                    }
+                }
+                PdfLoadResult.Failed -> {
+                    pendingProtectedBytes = null
+                    showLoadFailure(isAppend)
                 }
             }
+        }
+    }
+
+    private fun showLoadFailure(isAppend: Boolean) {
+        _uiState.update {
+            it.copy(
+                isLoading = false,
+                statusMessage = if (isAppend) {
+                    "Další PDF se nepodařilo připojit."
+                } else {
+                    "Soubor PDF se nepodařilo načíst."
+                }
+            )
+        }
+    }
+
+    fun submitPassword(password: String) {
+        val request = _uiState.value.passwordRequest ?: return
+        val bytes = pendingProtectedBytes ?: return
+        if (password.isEmpty()) return
+        processDocument(
+            bytes = bytes,
+            name = request.fileName,
+            isAppend = request.isAppend,
+            password = password
+        )
+    }
+
+    fun cancelPasswordRequest() {
+        pendingProtectedBytes = null
+        _uiState.update {
+            it.copy(
+                passwordRequest = null,
+                statusMessage = "Otevření zaheslovaného PDF bylo zrušeno."
+            )
         }
     }
 
@@ -102,30 +189,7 @@ internal class PdfStateHolder(private val bridge: PdfPlatformBridge) {
 
     fun appendDocument() {
         bridge.pickPdfFile { bytes, name ->
-            scope.launch {
-                _uiState.update { it.copy(isLoading = true, statusMessage = null) }
-                val loaded = withContext(Dispatchers.Default) {
-                    bridge.loadPdfBytes(bytes, name)
-                }
-                if (loaded.isNotEmpty()) {
-                    _uiState.update { state ->
-                        val combined = state.pages + loaded
-                        state.copy(
-                            pages = combined,
-                            currentPageIndex = combined.lastIndex,
-                            isLoading = false,
-                            statusMessage = "Připojeno stránek: ${loaded.size}"
-                        )
-                    }
-                } else {
-                    _uiState.update {
-                        it.copy(
-                            isLoading = false,
-                            statusMessage = "Další PDF se nepodařilo připojit."
-                        )
-                    }
-                }
-            }
+            processDocument(bytes = bytes, name = name, isAppend = true, password = null)
         }
     }
 

@@ -10,10 +10,18 @@ internal data class ExternalPdfDocument(
     val fileName: String
 )
 
+internal sealed class PdfLoadResult {
+    data class Success(val pages: List<PdfPageModel>) : PdfLoadResult()
+    data object PasswordRequired : PdfLoadResult()
+    data object WrongPassword : PdfLoadResult()
+    data object PasswordUnsupported : PdfLoadResult()
+    data object Failed : PdfLoadResult()
+}
+
 internal interface PdfPlatformBridge {
     val externalPdfFlow: StateFlow<ExternalPdfDocument?>
     fun clearExternalPdf()
-    suspend fun loadPdfBytes(bytes: ByteArray, fileNameHint: String?): List<PdfPageModel>
+    suspend fun loadPdfBytes(bytes: ByteArray, fileNameHint: String?, password: String? = null): PdfLoadResult
     suspend fun generateBlankPage(width: Int, height: Int): PdfPageModel
     suspend fun generatePagesFromText(title: String, bodyText: String, addRuledLines: Boolean): List<PdfPageModel>
     suspend fun exportPdfBytes(pages: List<PdfPageModel>): ByteArray
