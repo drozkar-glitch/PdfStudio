@@ -6,6 +6,7 @@ import cz.mares.pdfstudio.model.NormalizedPoint
 import cz.mares.pdfstudio.model.PdfPageModel
 import cz.mares.pdfstudio.model.PdfTextBox
 import cz.mares.pdfstudio.model.RedactRect
+import cz.mares.pdfstudio.platform.DocumentScanResult
 import cz.mares.pdfstudio.platform.PdfLoadResult
 import cz.mares.pdfstudio.platform.PdfPlatformBridge
 import kotlinx.coroutines.CoroutineScope
@@ -190,6 +191,61 @@ internal class PdfStateHolder(private val bridge: PdfPlatformBridge) {
     fun appendDocument() {
         bridge.pickPdfFile { bytes, name ->
             processDocument(bytes = bytes, name = name, isAppend = true, password = null)
+        }
+    }
+
+    fun scanDocument(append: Boolean) {
+        bridge.scanDocument { result ->
+            when (result) {
+                is DocumentScanResult.Success -> {
+                    if (!append) {
+                        bridge.clearExternalPdf()
+                    }
+                    processScannedImages(result.images, append)
+                }
+                DocumentScanResult.Cancelled -> Unit
+                is DocumentScanResult.Unavailable -> {
+                    _uiState.update { it.copy(statusMessage = result.message) }
+                }
+            }
+        }
+    }
+
+    private fun processScannedImages(images: List<ByteArray>, append: Boolean) {
+        scope.launch {
+            _uiState.update { it.copy(isLoading = true, statusMessage = null) }
+            val scannedPages = withContext(Dispatchers.Default) {
+                bridge.imagesToPages(images)
+            }
+            if (scannedPages.isEmpty()) {
+                _uiState.update {
+                    it.copy(
+                        isLoading = false,
+                        statusMessage = "Naskenované stránky se nepodařilo zpracovat."
+                    )
+                }
+            } else if (append) {
+                _uiState.update { state ->
+                    val combined = state.pages + scannedPages
+                    state.copy(
+                        pages = combined,
+                        currentPageIndex = combined.lastIndex,
+                        isLoading = false,
+                        statusMessage = "Připojeno naskenovaných stránek: ${scannedPages.size}"
+                    )
+                }
+            } else {
+                _uiState.update {
+                    it.copy(
+                        documentTitle = "Naskenovany_dokument",
+                        pages = scannedPages,
+                        currentPageIndex = 0,
+                        selectedTool = EditTool.NONE,
+                        isLoading = false,
+                        statusMessage = "Naskenováno stránek: ${scannedPages.size}"
+                    )
+                }
+            }
         }
     }
 

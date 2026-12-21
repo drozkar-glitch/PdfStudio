@@ -54,6 +54,7 @@ import androidx.compose.material.icons.filled.Layers
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.NoteAdd
 import androidx.compose.material.icons.filled.PanTool
+import androidx.compose.material.icons.filled.PhotoCamera
 import androidx.compose.material.icons.filled.Print
 import androidx.compose.material.icons.filled.Save
 import androidx.compose.material.icons.filled.Share
@@ -633,6 +634,12 @@ fun App() {
                     panOffset = Offset.Zero
                     stateHolder.createNewFromText(title, body, ruled)
                     showCreateDialog = false
+                },
+                onScanDocument = {
+                    zoomScale = 1f
+                    panOffset = Offset.Zero
+                    showCreateDialog = false
+                    stateHolder.scanDocument(append = false)
                 }
             )
         }
@@ -656,6 +663,10 @@ fun App() {
                 onAppendExternalPdf = {
                     showPageManagerDialog = false
                     stateHolder.appendDocument()
+                },
+                onScanAndAppend = {
+                    showPageManagerDialog = false
+                    stateHolder.scanDocument(append = true)
                 },
                 onDismiss = { showPageManagerDialog = false }
             )
@@ -1125,7 +1136,8 @@ internal fun AddOrEditTextDialog(
 internal fun CreateNewPdfDialog(
     onDismiss: () -> Unit,
     onCreateBlank: (String) -> Unit,
-    onCreateFromText: (String, String, Boolean) -> Unit
+    onCreateFromText: (String, String, Boolean) -> Unit,
+    onScanDocument: () -> Unit
 ) {
     var docTitle by remember { mutableStateOf("Nový dokument") }
     var docBody by remember { mutableStateOf("") }
@@ -1139,6 +1151,15 @@ internal fun CreateNewPdfDialog(
                 modifier = Modifier.fillMaxWidth(),
                 verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
+                OutlinedButton(
+                    onClick = onScanDocument,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Icon(Icons.Default.PhotoCamera, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text("Naskenovat dokument")
+                }
+
                 OutlinedTextField(
                     value = docTitle,
                     onValueChange = { docTitle = it },
@@ -1204,6 +1225,7 @@ internal fun PageManagerDialog(
     onDeletePage: (Int) -> Unit,
     onAddBlankPage: () -> Unit,
     onAppendExternalPdf: () -> Unit,
+    onScanAndAppend: () -> Unit,
     onDismiss: () -> Unit
 ) {
     var editedTitle by remember(documentTitle) { mutableStateOf(documentTitle) }
@@ -1250,6 +1272,17 @@ internal fun PageManagerDialog(
                         Spacer(modifier = Modifier.width(4.dp))
                         Text("Připojit PDF")
                     }
+                }
+
+                Spacer(modifier = Modifier.height(8.dp))
+
+                OutlinedButton(
+                    onClick = onScanAndAppend,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Icon(Icons.Default.PhotoCamera, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(modifier = Modifier.width(4.dp))
+                    Text("Naskenovat a připojit")
                 }
 
                 Spacer(modifier = Modifier.height(8.dp))

@@ -1,5 +1,6 @@
 package cz.mares.pdfstudio
 
+import android.app.Activity
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
@@ -15,8 +16,13 @@ import android.provider.OpenableColumns
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.IntentSenderRequest
 import androidx.activity.result.contract.ActivityResultContracts
+import com.google.mlkit.vision.documentscanner.GmsDocumentScannerOptions
+import com.google.mlkit.vision.documentscanner.GmsDocumentScanning
+import com.google.mlkit.vision.documentscanner.GmsDocumentScanningResult
 import cz.mares.pdfstudio.platform.AndroidBridgeHolder
+import cz.mares.pdfstudio.platform.DocumentScanResult
 import cz.mares.pdfstudio.ui.App
 import java.io.FileOutputStream
 
@@ -24,6 +30,35 @@ class MainActivity : ComponentActivity() {
 
     private var pendingPickCallback: ((ByteArray, String) -> Unit)? = null
     private var pendingSaveBytes: ByteArray? = null
+    private var pendingScanCallback: ((DocumentScanResult) -> Unit)? = null
+
+    private val scanDocumentLauncher = registerForActivityResult(
+        ActivityResultContracts.StartIntentSenderForResult()
+    ) { activityResult ->
+        val callback = pendingScanCallback
+        pendingScanCallback = null
+        if (callback == null) return@registerForActivityResult
+
+        if (activityResult.resultCode != Activity.RESULT_OK) {
+            callback(DocumentScanResult.Cancelled)
+            return@registerForActivityResult
+        }
+
+        try {
+            val scanResult = GmsDocumentScanningResult.fromActivityResultIntent(activityResult.data)
+            val images = scanResult?.pages.orEmpty().mapNotNull { page ->
+                contentResolver.openInputStream(page.imageUri)?.use { it.readBytes() }
+            }
+            if (images.isEmpty()) {
+                callback(DocumentScanResult.Cancelled)
+            } else {
+                callback(DocumentScanResult.Success(images))
+            }
+        } catch (e: Exception) {
+            e.printStackTrace()
+            callback(DocumentScanResult.Unavailable("Naskenované stránky se nepodařilo načíst."))
+        }
+    }
 
     private val openPdfLauncher = registerForActivityResult(
         ActivityResultContracts.OpenDocument()
@@ -85,6 +120,9 @@ class MainActivity : ComponentActivity() {
         AndroidBridgeHolder.printPdfTrigger = { fileName, bytes ->
             printPdfDocument(fileName, bytes)
         }
+        AndroidBridgeHolder.scanDocumentTrigger = { callback ->
+            startDocumentScanner(callback)
+        }
 
         if (savedInstanceState == null) {
             handleIncomingIntent(intent)
@@ -126,6 +164,37 @@ class MainActivity : ComponentActivity() {
             } catch (e: Exception) {
                 e.printStackTrace()
             }
+        }
+    }
+
+    private fun startDocumentScanner(callback: (DocumentScanResult) -> Unit) {
+        val unavailableMessage = "Skener dokumentů není na tomto zařízení dostupný (vyžaduje Služby Google Play)."
+        try {
+            val options = GmsDocumentScannerOptions.Builder()
+                .setScannerMode(GmsDocumentScannerOptions.SCANNER_MODE_FULL)
+                .setGalleryImportAllowed(true)
+                .setResultFormats(GmsDocumentScannerOptions.RESULT_FORMAT_JPEG)
+                .build()
+
+            GmsDocumentScanning.getClient(options)
+                .getStartScanIntent(this)
+                .addOnSuccessListener { intentSender ->
+                    try {
+                        pendingScanCallback = callback
+                        scanDocumentLauncher.launch(IntentSenderRequest.Builder(intentSender).build())
+                    } catch (e: Exception) {
+                        e.printStackTrace()
+                        pendingScanCallback = null
+                        callback(DocumentScanResult.Unavailable(unavailableMessage))
+                    }
+                }
+                .addOnFailureListener { e ->
+                    e.printStackTrace()
+                    callback(DocumentScanResult.Unavailable(unavailableMessage))
+                }
+        } catch (e: Exception) {
+            e.printStackTrace()
+            callback(DocumentScanResult.Unavailable(unavailableMessage))
         }
     }
 

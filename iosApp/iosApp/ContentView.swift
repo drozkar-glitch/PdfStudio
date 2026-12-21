@@ -1,6 +1,7 @@
 import UIKit
 import SwiftUI
 import PDFKit
+import VisionKit
 import ComposeApp
 
 // Hlavni SwiftUI pohled pro PdfStudio (cz.mares.pdfstudio)

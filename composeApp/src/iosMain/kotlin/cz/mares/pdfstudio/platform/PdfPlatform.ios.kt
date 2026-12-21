@@ -16,6 +16,7 @@ import platform.CoreGraphics.CGPointMake
 import platform.CoreGraphics.CGRectMake
 import platform.CoreGraphics.CGSizeMake
 import platform.Foundation.NSData
+import platform.Foundation.NSError
 import platform.Foundation.NSMutableData
 import platform.Foundation.NSTemporaryDirectory
 import platform.Foundation.NSURL
@@ -39,12 +40,16 @@ import platform.UIKit.UIGraphicsEndImageContext
 import platform.UIKit.UIGraphicsEndPDFContext
 import platform.UIKit.UIGraphicsGetImageFromCurrentImageContext
 import platform.UIKit.UIImage
+import platform.UIKit.UIImageJPEGRepresentation
 import platform.UIKit.UIImagePNGRepresentation
 import platform.UIKit.UILabel
 import platform.UIKit.UIPrintInteractionController
 import platform.UIKit.UIRectFill
 import platform.UIKit.UIViewController
 import platform.UIKit.popoverPresentationController
+import platform.VisionKit.VNDocumentCameraScan
+import platform.VisionKit.VNDocumentCameraViewController
+import platform.VisionKit.VNDocumentCameraViewControllerDelegateProtocol
 import platform.darwin.NSObject
 import platform.posix.memcpy
 import kotlin.math.max
@@ -111,6 +116,49 @@ private class IosDocumentPickerDelegate(
     }
 }
 
+@OptIn(ExperimentalForeignApi::class)
+private class IosDocumentScannerDelegate(
+    private val onFinished: (DocumentScanResult) -> Unit
+) : NSObject(), VNDocumentCameraViewControllerDelegateProtocol {
+
+    override fun documentCameraViewController(
+        controller: VNDocumentCameraViewController,
+        didFinishWithScan: VNDocumentCameraScan
+    ) {
+        val images = mutableListOf<ByteArray>()
+        val count = didFinishWithScan.pageCount.toInt()
+        for (i in 0 until count) {
+            val pageImage = didFinishWithScan.imageOfPageAtIndex(i.toULong())
+            val jpegData = UIImageJPEGRepresentation(pageImage, 0.9)
+            if (jpegData != null) {
+                images.add(jpegData.toByteArray())
+            }
+        }
+        controller.dismissViewControllerAnimated(true) {
+            if (images.isEmpty()) {
+                onFinished(DocumentScanResult.Cancelled)
+            } else {
+                onFinished(DocumentScanResult.Success(images))
+            }
+        }
+    }
+
+    override fun documentCameraViewControllerDidCancel(controller: VNDocumentCameraViewController) {
+        controller.dismissViewControllerAnimated(true) {
+            onFinished(DocumentScanResult.Cancelled)
+        }
+    }
+
+    override fun documentCameraViewController(
+        controller: VNDocumentCameraViewController,
+        didFailWithError: NSError
+    ) {
+        controller.dismissViewControllerAnimated(true) {
+            onFinished(DocumentScanResult.Unavailable("Skenování dokumentu se nezdařilo."))
+        }
+    }
+}
+
 internal object IosBridgeHolder {
     private val _externalPdfFlow = MutableStateFlow<ExternalPdfDocument?>(null)
     val externalPdfFlow: StateFlow<ExternalPdfDocument?> = _externalPdfFlow.asStateFlow()
@@ -126,6 +174,7 @@ internal class IosPdfPlatformBridge : PdfPlatformBridge {
     private val defaultPageWidth = 1240
     private val defaultPageHeight = 1754
     private var activePickerDelegate: IosDocumentPickerDelegate? = null
+    private var activeScannerDelegate: IosDocumentScannerDelegate? = null
 
     override val externalPdfFlow: StateFlow<ExternalPdfDocument?>
         get() = IosBridgeHolder.externalPdfFlow
@@ -439,6 +488,62 @@ internal class IosPdfPlatformBridge : PdfPlatformBridge {
 
     override fun savePdfFile(fileName: String, bytes: ByteArray) {
         shareFile(fileName, bytes)
+    }
+
+    override fun scanDocument(onResult: (DocumentScanResult) -> Unit) {
+        if (!VNDocumentCameraViewController.isSupported()) {
+            onResult(DocumentScanResult.Unavailable("Toto zařízení nepodporuje skenování dokumentů."))
+            return
+        }
+        val controller = topViewController()
+        if (controller == null) {
+            onResult(DocumentScanResult.Unavailable("Skener dokumentů se nepodařilo otevřít."))
+            return
+        }
+
+        val delegate = IosDocumentScannerDelegate { result ->
+            activeScannerDelegate = null
+            onResult(result)
+        }
+        activeScannerDelegate = delegate
+
+        val scanner = VNDocumentCameraViewController()
+        scanner.delegate = delegate
+        controller.presentViewController(scanner, animated = true, completion = null)
+    }
+
+    override suspend fun imagesToPages(images: List<ByteArray>): List<PdfPageModel> {
+        val pages = mutableListOf<PdfPageModel>()
+        for (imageBytes in images) {
+            val sourceImage = UIImage.imageWithData(imageBytes.toNSData()) ?: continue
+            val (srcW, srcH) = sourceImage.size.useContents { width to height }
+            if (srcW <= 0.0 || srcH <= 0.0) continue
+
+            val targetW = defaultPageWidth
+            val targetH = (srcH * targetW.toDouble() / srcW).toInt().coerceAtLeast(100)
+
+            UIGraphicsBeginImageContextWithOptions(
+                CGSizeMake(targetW.toDouble(), targetH.toDouble()),
+                true,
+                1.0
+            )
+            sourceImage.drawInRect(CGRectMake(0.0, 0.0, targetW.toDouble(), targetH.toDouble()))
+            val scaledImage = UIGraphicsGetImageFromCurrentImageContext()
+            UIGraphicsEndImageContext()
+
+            val jpegBytes = scaledImage?.let { UIImageJPEGRepresentation(it, 0.9)?.toByteArray() }
+            if (jpegBytes != null && jpegBytes.isNotEmpty()) {
+                pages.add(
+                    PdfPageModel(
+                        id = "p_${Random.nextLong()}",
+                        width = targetW,
+                        height = targetH,
+                        imageBytes = jpegBytes
+                    )
+                )
+            }
+        }
+        return pages
     }
 }
 

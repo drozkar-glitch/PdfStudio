@@ -18,6 +18,12 @@ internal sealed class PdfLoadResult {
     data object Failed : PdfLoadResult()
 }
 
+internal sealed class DocumentScanResult {
+    class Success(val images: List<ByteArray>) : DocumentScanResult()
+    data object Cancelled : DocumentScanResult()
+    data class Unavailable(val message: String) : DocumentScanResult()
+}
+
 internal interface PdfPlatformBridge {
     val externalPdfFlow: StateFlow<ExternalPdfDocument?>
     fun clearExternalPdf()
@@ -29,6 +35,8 @@ internal interface PdfPlatformBridge {
     fun printFile(fileName: String, bytes: ByteArray)
     fun pickPdfFile(onFileSelected: (ByteArray, String) -> Unit)
     fun savePdfFile(fileName: String, bytes: ByteArray)
+    fun scanDocument(onResult: (DocumentScanResult) -> Unit)
+    suspend fun imagesToPages(images: List<ByteArray>): List<PdfPageModel>
 }
 
 internal expect fun getPlatformBridge(): PdfPlatformBridge

@@ -42,6 +42,7 @@ internal object AndroidBridgeHolder {
     var pickPdfTrigger: (((ByteArray, String) -> Unit) -> Unit)? = null
     var savePdfTrigger: ((String, ByteArray) -> Unit)? = null
     var printPdfTrigger: ((String, ByteArray) -> Unit)? = null
+    var scanDocumentTrigger: (((DocumentScanResult) -> Unit) -> Unit)? = null
 
     private val _externalPdfFlow = MutableStateFlow<ExternalPdfDocument?>(null)
     val externalPdfFlow: StateFlow<ExternalPdfDocument?> = _externalPdfFlow.asStateFlow()
@@ -530,6 +531,70 @@ internal class AndroidPdfPlatformBridge : PdfPlatformBridge {
 
     override fun savePdfFile(fileName: String, bytes: ByteArray) {
         AndroidBridgeHolder.savePdfTrigger?.invoke(fileName, bytes)
+    }
+
+    override fun scanDocument(onResult: (DocumentScanResult) -> Unit) {
+        val trigger = AndroidBridgeHolder.scanDocumentTrigger
+        if (trigger == null) {
+            onResult(DocumentScanResult.Unavailable("Skener dokumentů není připravený."))
+        } else {
+            trigger(onResult)
+        }
+    }
+
+    override suspend fun imagesToPages(images: List<ByteArray>): List<PdfPageModel> {
+        val pages = mutableListOf<PdfPageModel>()
+        for (imageBytes in images) {
+            try {
+                scannedImageToPage(imageBytes)?.let { pages.add(it) }
+            } catch (e: Exception) {
+                e.printStackTrace()
+            } catch (e: OutOfMemoryError) {
+                e.printStackTrace()
+            }
+        }
+        return pages
+    }
+
+    private fun scannedImageToPage(imageBytes: ByteArray): PdfPageModel? {
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeByteArray(imageBytes, 0, imageBytes.size, bounds)
+        if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
+
+        // Hrube zmenseni uz pri dekodovani, aby velke fotky nezahltily pamet
+        var sampleSize = 1
+        while (bounds.outWidth / (sampleSize * 2) >= defaultPageWidth) {
+            sampleSize *= 2
+        }
+        val decodeOptions = BitmapFactory.Options().apply { inSampleSize = sampleSize }
+        val decoded = BitmapFactory.decodeByteArray(imageBytes, 0, imageBytes.size, decodeOptions)
+            ?: return null
+
+        val targetWidth = defaultPageWidth
+        val targetHeight = (decoded.height.toFloat() * targetWidth / decoded.width.toFloat())
+            .toInt()
+            .coerceAtLeast(100)
+        val scaled = if (decoded.width == targetWidth && decoded.height == targetHeight) {
+            decoded
+        } else {
+            Bitmap.createScaledBitmap(decoded, targetWidth, targetHeight, true)
+        }
+
+        try {
+            val out = ByteArrayOutputStream()
+            scaled.compress(Bitmap.CompressFormat.JPEG, 90, out)
+            return PdfPageModel(
+                id = UUID.randomUUID().toString(),
+                width = targetWidth,
+                height = targetHeight,
+                imageBytes = out.toByteArray()
+            )
+        } finally {
+            if (scaled !== decoded) {
+                scaled.recycle()
+            }
+            decoded.recycle()
+        }
     }
 }
 
